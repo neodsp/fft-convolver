@@ -35,8 +35,9 @@ use rtsan_standalone::nonblocking;
 /// *peak* cost.
 ///
 /// On an audio thread, where the CPU budget is set by the worst callback rather
-/// than the average one, prefer [`FFTConvolver`] if you need steady per-callback
-/// cost, especially at block sizes of 256 samples and above. For offline
+/// than the average one, prefer
+/// [`ThreadedFFTConvolver`](crate::ThreadedFFTConvolver), which moves the tail
+/// to a worker thread, or [`FFTConvolver`] if you cannot spawn one. For offline
 /// rendering, where only the total matters, this convolver is the better choice.
 #[derive(Clone, Debug)]
 pub struct TwoStageFFTConvolver<F: FftNum> {

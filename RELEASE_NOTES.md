@@ -2,11 +2,13 @@
 
 ### Breaking Changes
 
-- **`FFTConvolverError` gained a `WorkerSpawn` variant** for a worker thread that could not be started, and is now `#[non_exhaustive]`. Matches on it need a wildcard arm; in exchange, later variants will not be breaking.
+- **`FFTConvolverError` gained a `WorkerSpawn` and a `WorkerStopped` variant** for a worker thread that could not be started or that no longer exists, and is now `#[non_exhaustive]`. Matches on it need a wildcard arm; in exchange, later variants will not be breaking.
 
 ### New Features
 
-- **`ThreadedFFTConvolver`**: A two-stage convolver that runs the tail stage on a worker thread. `TwoStageFFTConvolver` computes the whole tail on the call that completes a tail block, which lowers the average cost per call but not the peak; this one keeps the head and transition stages on the audio thread and hands the tail block over instead, so the audio thread's cost stays steady. The handoff uses lock-free SPSC ring buffers and a wake based on the standard library's thread parking, never a mutex. The audio thread never waits for the worker: if a deadline is missed the tail contributes silence for that block period, `missed_blocks()` counts it, and the output is exact again afterwards. Use `sync()` for deterministic offline rendering.
+- **`ThreadedFFTConvolver`**: A two-stage convolver that runs the tail stage on a worker thread. `TwoStageFFTConvolver` computes the whole tail on the call that completes a tail block, which lowers the average cost per call but not the peak; this one keeps the head and transition stages on the audio thread and hands the tail block over instead, so the audio thread's cost stays steady. The handoff uses lock-free SPSC ring buffers and a wake based on the standard library's thread parking, never a mutex. The audio thread never waits for the worker: if a deadline is missed the tail contributes silence for that block period, `missed_blocks()` counts it, and the output is exact again afterwards. Keep the buffers passed to `process()` at or below `tail_block_size()`, since a larger one leaves the worker no time to deliver.
+
+- **`ThreadedFFTConvolver::process_offline`**: Waits for the worker instead of missing a deadline, for rendering faster than real time. The output is exact for any buffer size. Not real-time safe.
 
 - **`ThreadedFFTConvolver::init_with_setup`**: Runs a closure on the worker thread before it starts convolving, which is where a real-time priority has to be requested from on Linux and macOS. No priority is set by default, since the right value depends on what the host gave the audio callback.
 

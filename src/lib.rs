@@ -48,7 +48,7 @@
 //! block, which is several times cheaper on average for long responses. The
 //! catch is that one call in every `tail_block_size / buffer_size` convolves the
 //! whole tail at once and costs far more than its neighbours. Choose it for
-//! offline rendering, where it is the fastest correct option, for swapping the
+//! offline rendering, where only the total cost matters, for swapping the
 //! impulse response at runtime, and anywhere you cannot spawn a thread.
 //!
 //! **[`ThreadedFFTConvolver`]** splits the response the same way but hands the
@@ -58,9 +58,10 @@
 //! most for multi-channel signals: with [`TwoStageFFTConvolver`], every channel
 //! at the same buffer size hits its tail block boundary on the same callback, so
 //! the spike scales with channel count even though the typical call does not. It
-//! has no `set_response()`, and offline it is slower than
-//! [`TwoStageFFTConvolver`], because waiting for the worker costs more than it
-//! saves when there is no stream to keep up with.
+//! has no `set_response()`, and its buffers should not exceed the tail block
+//! size, or the worker has no time to deliver. To render offline with it, call
+//! [`process_offline()`](ThreadedFFTConvolver::process_offline), which waits for
+//! the worker instead of dropping a late tail.
 //!
 //! ## Examples
 //!
@@ -138,7 +139,10 @@
 //! [`ThreadedFFTConvolver`] differs in three ways: it has no `set_response()`,
 //! its [`process()`](ThreadedFFTConvolver::process) performs one thread wake per
 //! tail block, and dropping it joins the worker thread, so drop it from a normal
-//! thread rather than from the callback.
+//! thread rather than from the callback. Its
+//! [`process_offline()`](ThreadedFFTConvolver::process_offline) and
+//! [`sync()`](ThreadedFFTConvolver::sync) wait for the worker and are not
+//! real-time safe.
 //!
 //! Real-time safe here means no allocations, locks or syscalls. It does not mean
 //! constant time, which is what the benchmarks above are about.
@@ -187,7 +191,9 @@ pub enum FFTConvolverError {
     #[error("error in fft: {0}")]
     Fft(#[from] FftError),
     #[error("could not spawn the convolution worker thread: {0}")]
-    WorkerSpawn(#[from] std::io::Error),
+    WorkerSpawn(#[source] std::io::Error),
+    #[error("the convolution worker stopped before finishing its work")]
+    WorkerStopped,
 }
 
 /// FFTConvolver
@@ -626,8 +632,8 @@ mod tests {
 
         assert_eq!(convolver.fft_buffer.len(), 32);
         assert_eq!(*convolver.fft_buffer.first().unwrap(), 1.);
-        for i in 1..convolver.fft_buffer.len() {
-            assert_eq!(convolver.fft_buffer[i], 0.);
+        for &value in &convolver.fft_buffer[1..] {
+            assert_eq!(value, 0.);
         }
 
         assert_eq!(convolver.pre_multiplied.len(), 17);

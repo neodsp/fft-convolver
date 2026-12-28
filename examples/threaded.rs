@@ -8,8 +8,9 @@
 //!   spike, at the price of one thread
 //!
 //! Not for:
-//! - offline rendering, where `TwoStageFFTConvolver` is faster: the worker has
-//!   a deadline, so correctness would force you to wait for it
+//! - offline rendering with `process()`, which drops the tail when the worker
+//!   is late. Use `process_offline()`, or `TwoStageFFTConvolver` if you do not
+//!   need the real-time path at all
 //! - swapping the impulse response at runtime, which needs `set_response` and
 //!   so `TwoStageFFTConvolver`
 //! - anywhere a thread cannot be spawned

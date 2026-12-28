@@ -1,4 +1,4 @@
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering, fence};
 use std::sync::{Arc, OnceLock};
 use std::thread::{self, JoinHandle, Thread};
 use std::time::Duration;
@@ -10,11 +10,16 @@ use rtsan_standalone::{blocking, nonblocking};
 use crate::utilities::{compute_tail_block_size, next_power_of_2};
 use crate::{FFTConvolver, FFTConvolverError};
 
-/// Capacity of each handoff ring, in tail blocks.
+/// Capacity of each handoff ring, in tail blocks, and the limit on how many
+/// blocks may be in flight.
 ///
 /// Only two blocks can be in flight in normal operation (see [`Link`]), so this
 /// leaves headroom before the recovery path in
 /// [`exchange_tail_block`](ThreadedFFTConvolver::exchange_tail_block) triggers.
+///
+/// The limit covers queued blocks, the one being convolved and results that have
+/// not been picked up. That guarantees room for every result, so the worker can
+/// always finish what it was given and waiting for it cannot deadlock.
 const RING_BLOCKS: usize = 4;
 
 /// Upper bound on how long the worker sleeps before looking for work itself.
@@ -155,7 +160,9 @@ struct Shared {
 ///         break;
 ///     }
 ///     if worked == 0 {
-///         std::thread::park();
+///         // The timeout covers a convolver that was dropped before this thread
+///         // was registered, and so had nothing to wake.
+///         std::thread::park_timeout(std::time::Duration::from_millis(100));
 ///     }
 /// }
 /// # }
@@ -270,7 +277,8 @@ impl<F: FftNum> WorkerInner<F> {
         let mut processed = 0;
         loop {
             // Never drop a result: if there is no room, leave the input queued
-            // and come back to it. Results have to stay one-to-one with the
+            // and come back to it. The limit on blocks in flight means there
+            // always is room, see `RING_BLOCKS`. Results have to stay one-to-one with the
             // blocks that were handed over, otherwise the audio thread cannot
             // tell which block a result belongs to.
             if self.output.slots() < self.block_size {
@@ -338,6 +346,34 @@ struct Link<F: FftNum> {
 }
 
 impl<F: FftNum> Link<F> {
+    /// Waits until the worker has finished every block handed to it, or returns
+    /// `WorkerStopped` if it no longer exists and never will.
+    #[blocking]
+    fn wait_until_idle(&self) -> Result<(), FFTConvolverError> {
+        #[cfg(debug_assertions)]
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+
+        while self.shared.completed.load(Ordering::Acquire) < self.pushed {
+            if self.to_worker.is_abandoned() {
+                // The worker may have finished its last block between the two
+                // checks. `is_abandoned` does not synchronize by itself.
+                fence(Ordering::Acquire);
+                if self.shared.completed.load(Ordering::Acquire) >= self.pushed {
+                    break;
+                }
+                return Err(FFTConvolverError::WorkerStopped);
+            }
+            #[cfg(debug_assertions)]
+            assert!(
+                std::time::Instant::now() < deadline,
+                "waited 5s for the tail worker; is anything running it? \
+                 after split() the caller owns the thread, see TailWorker::run"
+            );
+            thread::yield_now();
+        }
+        Ok(())
+    }
+
     #[blocking]
     fn shutdown(&mut self) {
         self.shared.shutdown.store(true, Ordering::Release);
@@ -397,6 +433,16 @@ impl<F: FftNum> std::fmt::Debug for Link<F> {
 /// Reaching this point means the worker is several block periods behind, which
 /// is a broken configuration rather than a hiccup.
 ///
+/// Two things take the worker's block period away, and with it the guarantee:
+///
+/// - **Buffers larger than the tail block.** A single [`process`](Self::process)
+///   call then crosses several tail block boundaries back to back, and the
+///   worker misses deadlines however fast the machine is. Keep the buffers at or
+///   below [`tail_block_size`](Self::tail_block_size).
+/// - **Rendering faster than real time.** Use
+///   [`process_offline`](Self::process_offline) for that, which waits for the
+///   worker and accepts buffers of any size.
+///
 /// Give the worker a real-time priority below the audio callback but above
 /// normal threads; otherwise an unrelated busy thread can preempt it into a
 /// missed deadline. The worker thread is named `fft-convolver-tail`.
@@ -406,8 +452,9 @@ impl<F: FftNum> std::fmt::Debug for Link<F> {
 /// [`process`](Self::process) and [`reset`](Self::reset) are real-time safe: no
 /// allocations, no locks, and the only syscall is the wake that hands a block to
 /// the worker, once per tail block. [`init`](Self::init),
-/// [`init_default`](Self::init_default) and [`sync`](Self::sync) are not, and
-/// neither is dropping the convolver, which joins the worker thread. Drop it
+/// [`init_default`](Self::init_default),
+/// [`process_offline`](Self::process_offline) and [`sync`](Self::sync) are not,
+/// and neither is dropping the convolver, which joins the worker thread. Drop it
 /// from the thread that created it, not from the audio callback.
 ///
 /// Unlike the other two convolvers, this one has no `set_response`. Changing the
@@ -552,6 +599,11 @@ impl<F: FftNum> ThreadedFFTConvolver<F> {
     /// `setup` is not run when the impulse response is short enough that no
     /// worker is needed.
     ///
+    /// This does not wait for `setup` to finish. If `setup` panics, the worker
+    /// is gone and the tail stays silent: [`process`](Self::process) counts every
+    /// block period as missed, while [`process_offline`](Self::process_offline)
+    /// and [`sync`](Self::sync) return `WorkerStopped`.
+    ///
     /// # Example
     ///
     /// ```
@@ -604,7 +656,7 @@ impl<F: FftNum> ThreadedFFTConvolver<F> {
                 // Leaving the link in place would give a convolver whose tail
                 // is never convolved, so drop everything instead.
                 *self = Self::default();
-                Err(error.into())
+                Err(FFTConvolverError::WorkerSpawn(error))
             }
         }
     }
@@ -787,9 +839,14 @@ impl<F: FftNum> ThreadedFFTConvolver<F> {
     /// Convolves the input samples with the impulse response and outputs the result
     ///
     /// This is a real-time safe operation that performs no allocations. Internal
-    /// buffering handles arbitrary sizes and ensures the output is always
-    /// properly aligned with the input (zero latency except for processing
-    /// time).
+    /// buffering ensures the output is always properly aligned with the input
+    /// (zero latency except for processing time).
+    ///
+    /// Any buffer size is accepted, but keep it at or below
+    /// [`tail_block_size`](Self::tail_block_size): a larger one crosses several
+    /// tail block boundaries in one call, which leaves the worker no time to
+    /// deliver in between. To render faster than real time, use
+    /// [`process_offline`](Self::process_offline).
     ///
     /// Once per tail block this hands a block to the worker and picks up the
     /// previous result, which costs two copies of `tail_block_size` samples and
@@ -821,6 +878,61 @@ impl<F: FftNum> ThreadedFFTConvolver<F> {
     /// ```
     #[nonblocking]
     pub fn process(&mut self, input: &[F], output: &mut [F]) -> Result<(), FFTConvolverError> {
+        self.process_inner(input, output, false)
+    }
+
+    /// Like [`process`](Self::process), but waits for the worker instead of
+    /// missing a deadline
+    ///
+    /// This is **not** real-time safe and must not be called from an audio
+    /// callback. Use it to render offline with a convolver that otherwise runs
+    /// in real time, such as a plugin whose host is bouncing: the output is
+    /// exact however fast it is called and however large the buffers are.
+    ///
+    /// Both methods share the same state, so they can be mixed freely. If the
+    /// tail already missed blocks in `process`, it still needs the recovery
+    /// described [above](Self#missed-deadlines), or a [`reset`](Self::reset).
+    ///
+    /// As with [`sync`](Self::sync), something has to be driving the worker on
+    /// another thread. After [`split`](Self::split), that is up to the caller.
+    ///
+    /// # Returns
+    ///
+    /// Returns `InputOutputLengthMismatch` if `input` and `output` have different
+    /// lengths, `Fft` if an FFT operation fails, and `WorkerStopped` if the
+    /// worker no longer exists. In that last case `output` is complete except
+    /// for the worker's contribution.
+    ///
+    /// # Example
+    ///
+    /// ```
+    /// use fft_convolver::ThreadedFFTConvolver;
+    ///
+    /// let ir = vec![0.5_f32; 100_000];
+    /// let mut convolver = ThreadedFFTConvolver::default();
+    /// convolver.init_default(64, &ir).unwrap();
+    ///
+    /// let input = vec![1.0_f32; 48_000];
+    /// let mut output = vec![0.0_f32; 48_000];
+    /// convolver.process_offline(&input, &mut output).unwrap();
+    /// assert_eq!(convolver.missed_blocks(), 0);
+    /// ```
+    #[blocking]
+    pub fn process_offline(
+        &mut self,
+        input: &[F],
+        output: &mut [F],
+    ) -> Result<(), FFTConvolverError> {
+        self.process_inner(input, output, true)
+    }
+
+    /// Never blocks unless `wait` is set.
+    fn process_inner(
+        &mut self,
+        input: &[F],
+        output: &mut [F],
+        wait: bool,
+    ) -> Result<(), FFTConvolverError> {
         if input.len() != output.len() {
             return Err(FFTConvolverError::InputOutputLengthMismatch);
         }
@@ -832,6 +944,9 @@ impl<F: FftNum> ThreadedFFTConvolver<F> {
 
         let len = input.len();
         let mut processed = 0;
+        // Reported only once all input is consumed, so that a stopped worker
+        // does not leave the stages out of step with each other.
+        let mut worker_status = Ok(());
 
         while processed < len {
             let remaining = len - processed;
@@ -888,6 +1003,9 @@ impl<F: FftNum> ThreadedFFTConvolver<F> {
             }
 
             if self.tail_input_fill == self.tail_block_size {
+                if wait {
+                    worker_status = worker_status.and(self.sync());
+                }
                 self.exchange_tail_block();
                 self.tail_input_fill = 0;
                 self.precalculated_pos = 0;
@@ -896,7 +1014,7 @@ impl<F: FftNum> ThreadedFFTConvolver<F> {
             processed += processing;
         }
 
-        Ok(())
+        worker_status
     }
 
     /// Picks up the result of the previous block and hands over the next one.
@@ -945,13 +1063,20 @@ impl<F: FftNum> ThreadedFFTConvolver<F> {
             }
         }
 
-        // Hand the block that just filled up over to the worker.
-        match link.to_worker.write_chunk_uninit(block_size) {
-            Ok(chunk) => {
+        // Hand the block that just filled up over to the worker, unless too many
+        // are in flight already.
+        let in_flight = link.pushed - link.taken;
+        let chunk = if in_flight < RING_BLOCKS as u64 {
+            link.to_worker.write_chunk_uninit(block_size).ok()
+        } else {
+            None
+        };
+        match chunk {
+            Some(chunk) => {
                 chunk.fill_from_iter(self.tail_input.iter().copied());
                 link.pushed += 1;
             }
-            Err(_) => {
+            None => {
                 // The worker is several blocks behind. Blocks have to reach it
                 // in order, so instead of skipping one and leaving its history
                 // misaligned for good, restart the tail from the next block.
@@ -1027,19 +1152,22 @@ impl<F: FftNum> ThreadedFFTConvolver<F> {
     /// want: call it after each `process` call of at most `tail_block_size`
     /// samples and no deadline can be missed.
     ///
-    /// It is not the way to render offline. Waiting for the worker serialises
-    /// the handoff, so it costs more than it saves when there is no real-time
-    /// stream to keep up with;
-    /// [`TwoStageFFTConvolver`](crate::TwoStageFFTConvolver) is faster there.
+    /// To render offline, use [`process_offline`](Self::process_offline) instead,
+    /// which has no limit on the buffer size and lets the worker run in parallel.
     ///
     /// Something has to be driving the worker for this to return. That is
     /// always the case after [`init`](Self::init), but after
     /// [`split`](Self::split) it means the caller has to be running
     /// [`TailWorker::run`] on another thread. If you drive the worker yourself
     /// with [`TailWorker::run_pending`], call that instead of this; it does the
-    /// same work without blocking. Waiting for a worker that nobody runs would
-    /// hang, so debug builds panic after a generous timeout rather than
-    /// stopping silently.
+    /// same work without blocking. Waiting for a worker that exists but that
+    /// nobody runs would hang, so debug builds panic after a generous timeout
+    /// rather than stopping silently.
+    ///
+    /// # Returns
+    ///
+    /// Returns `WorkerStopped` if the worker no longer exists, because its thread
+    /// panicked or the [`TailWorker`] was dropped, with blocks left unfinished.
     ///
     /// # Example
     ///
@@ -1054,28 +1182,15 @@ impl<F: FftNum> ThreadedFFTConvolver<F> {
     /// let mut output = vec![0.0_f32; 256];
     /// for _ in 0..8 {
     ///     convolver.process(&input, &mut output).unwrap();
-    ///     convolver.sync();
+    ///     convolver.sync().unwrap();
     /// }
     /// assert_eq!(convolver.missed_blocks(), 0);
     /// ```
     #[blocking]
-    pub fn sync(&self) {
-        let Some(link) = self.link.as_ref() else {
-            return;
-        };
-        // At most two blocks are ever in flight and the rings hold four, so a
-        // worker that is being driven can always make progress.
-        #[cfg(debug_assertions)]
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
-
-        while link.shared.completed.load(Ordering::Acquire) < link.pushed {
-            #[cfg(debug_assertions)]
-            assert!(
-                std::time::Instant::now() < deadline,
-                "sync() waited 5s for the tail worker; is anything running it? \
-                 after split() the caller owns the thread, see TailWorker::run"
-            );
-            thread::yield_now();
+    pub fn sync(&self) -> Result<(), FFTConvolverError> {
+        match self.link.as_ref() {
+            Some(link) => link.wait_until_idle(),
+            None => Ok(()),
         }
     }
 
@@ -1148,7 +1263,7 @@ mod tests {
             convolver
                 .process(&input[pos..end], &mut output[pos..end])
                 .unwrap();
-            convolver.sync();
+            convolver.sync().unwrap();
             pos = end;
         }
         output
@@ -1297,7 +1412,7 @@ mod tests {
             convolver
                 .process(&input[pos..end], &mut output[pos..end])
                 .unwrap();
-            convolver.sync();
+            convolver.sync().unwrap();
             pos = end;
             if pos == input.len() {
                 break;
@@ -1365,7 +1480,7 @@ mod tests {
         process_synced(&mut used, &history, TAIL);
         // Synced, so a finished result for the block before the reset is
         // waiting in the return ring and has to be dropped as stale.
-        used.sync();
+        used.sync().unwrap();
         used.reset();
         let after_reset = process_synced(&mut used, &input, TAIL);
 
@@ -1454,6 +1569,99 @@ mod tests {
         // match again; from there on the output must be exact.
         let rebuilt = ir.len().next_multiple_of(tail) + tail;
         assert_close(&output[rebuilt..], &expected[rebuilt..], 1e-4);
+    }
+
+    /// One call crossing many block boundaries is what `process` cannot do
+    /// without missing deadlines.
+    #[test]
+    #[cfg_attr(miri, ignore = "too slow under miri, see miri_smoke")]
+    fn offline_is_exact_for_any_buffer_size() {
+        let ir = impulse_response(20_000);
+        let input = signal(40 * TAIL + 17);
+        let expected = reference(HEAD, TAIL, &ir, &input);
+
+        for chunk in [100, TAIL, 3 * TAIL + 5, input.len()] {
+            let mut convolver = ThreadedFFTConvolver::<f32>::default();
+            convolver.init(HEAD, TAIL, &ir).unwrap();
+            let mut output = vec![0.0; input.len()];
+            for (input, output) in input.chunks(chunk).zip(output.chunks_mut(chunk)) {
+                convolver.process_offline(input, output).unwrap();
+            }
+            assert_close(&output, &expected, 1e-4);
+            assert_eq!(convolver.missed_blocks(), 0);
+        }
+    }
+
+    /// Waiting right after an overload used to deadlock: more blocks were in
+    /// flight than the return ring had room for, so the worker stalled.
+    #[test]
+    #[cfg_attr(miri, ignore = "too slow under miri")]
+    fn waiting_after_an_overload_does_not_deadlock() {
+        let ir = impulse_response(100_000);
+        let burst = signal(40 * TAIL);
+        let mut output = vec![0.0; burst.len()];
+
+        let mut convolver = ThreadedFFTConvolver::<f32>::default();
+        convolver.init(HEAD, TAIL, &ir).unwrap();
+        convolver.process(&burst, &mut output).unwrap();
+        convolver.sync().unwrap();
+
+        convolver.process(&burst, &mut output).unwrap();
+        convolver.process_offline(&burst, &mut output).unwrap();
+
+        convolver.reset();
+        convolver.process_offline(&burst, &mut output).unwrap();
+        assert_close(&output, &reference(HEAD, TAIL, &ir, &burst), 1e-4);
+    }
+
+    /// The worker is driven by hand here, so the number of blocks in flight is
+    /// deterministic: it has to be able to finish all of them in one go.
+    #[test]
+    #[cfg_attr(miri, ignore = "too slow under miri, see miri_smoke")]
+    fn a_stalled_worker_can_always_catch_up() {
+        let ir = impulse_response(4000);
+        let input = signal(10 * TAIL);
+        let mut output = vec![0.0; input.len()];
+
+        let (mut convolver, mut worker) =
+            ThreadedFFTConvolver::<f32>::split(HEAD, TAIL, &ir).unwrap();
+        convolver.process(&input, &mut output).unwrap();
+
+        assert_eq!(worker.run_pending(), RING_BLOCKS);
+        convolver.sync().unwrap();
+    }
+
+    #[test]
+    #[cfg_attr(miri, ignore = "too slow under miri, see miri_smoke")]
+    fn a_stopped_worker_is_reported() {
+        let ir = impulse_response(4000);
+        let input = signal(3 * TAIL + 10);
+        let mut output = vec![0.0; input.len()];
+
+        let (mut dropped, worker) = ThreadedFFTConvolver::<f32>::split(HEAD, TAIL, &ir).unwrap();
+        drop(worker);
+
+        let mut panicked = ThreadedFFTConvolver::<f32>::default();
+        panicked
+            .init_with_setup(HEAD, TAIL, &ir, || panic!("expected by this test"))
+            .unwrap();
+
+        for convolver in [&mut dropped, &mut panicked] {
+            // Twice, to check that the error leaves the convolver usable.
+            for _ in 0..2 {
+                assert!(matches!(
+                    convolver.process_offline(&input, &mut output),
+                    Err(FFTConvolverError::WorkerStopped)
+                ));
+            }
+            assert!(matches!(
+                convolver.sync(),
+                Err(FFTConvolverError::WorkerStopped)
+            ));
+            // The audio path carries on without the tail.
+            convolver.process(&input, &mut output).unwrap();
+            assert!(convolver.missed_blocks() > 0);
+        }
     }
 
     #[test]
@@ -1681,7 +1889,7 @@ mod tests {
             convolver
                 .process(&input[pos..end], &mut output[pos..end])
                 .unwrap();
-            convolver.sync();
+            convolver.sync().unwrap();
             pos = end;
         }
 

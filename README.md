@@ -50,7 +50,7 @@ right choice up to roughly 16k samples of impulse response.
 block, which is several times cheaper on average for long responses. The
 catch is that one call in every `tail_block_size / buffer_size` convolves the
 whole tail at once and costs far more than its neighbours. Choose it for
-offline rendering, where it is the fastest correct option, for swapping the
+offline rendering, where only the total cost matters, for swapping the
 impulse response at runtime, and anywhere you cannot spawn a thread.
 
 **[`ThreadedFFTConvolver`](https://docs.rs/fft-convolver/latest/fft_convolver/threaded/struct.ThreadedFFTConvolver.html)** splits the response the same way but hands the
@@ -60,9 +60,10 @@ budget is set by the worst callback rather than the average one. This matters
 most for multi-channel signals: with [`TwoStageFFTConvolver`](https://docs.rs/fft-convolver/latest/fft_convolver/two_stage/struct.TwoStageFFTConvolver.html), every channel
 at the same buffer size hits its tail block boundary on the same callback, so
 the spike scales with channel count even though the typical call does not. It
-has no `set_response()`, and offline it is slower than
-[`TwoStageFFTConvolver`](https://docs.rs/fft-convolver/latest/fft_convolver/two_stage/struct.TwoStageFFTConvolver.html), because waiting for the worker costs more than it
-saves when there is no stream to keep up with.
+has no `set_response()`, and its buffers should not exceed the tail block
+size, or the worker has no time to deliver. To render offline with it, call
+[`process_offline()`](https://docs.rs/fft-convolver/latest/fft_convolver/threaded/struct.ThreadedFFTConvolver.html#method.process_offline), which waits for
+the worker instead of dropping a late tail.
 
 ## Examples
 
@@ -140,7 +141,10 @@ before the audio thread starts.
 [`ThreadedFFTConvolver`](https://docs.rs/fft-convolver/latest/fft_convolver/threaded/struct.ThreadedFFTConvolver.html) differs in three ways: it has no `set_response()`,
 its [`process()`](https://docs.rs/fft-convolver/latest/fft_convolver/threaded/struct.ThreadedFFTConvolver.html#method.process) performs one thread wake per
 tail block, and dropping it joins the worker thread, so drop it from a normal
-thread rather than from the callback.
+thread rather than from the callback. Its
+[`process_offline()`](https://docs.rs/fft-convolver/latest/fft_convolver/threaded/struct.ThreadedFFTConvolver.html#method.process_offline) and
+[`sync()`](https://docs.rs/fft-convolver/latest/fft_convolver/threaded/struct.ThreadedFFTConvolver.html#method.sync) wait for the worker and are not
+real-time safe.
 
 Real-time safe here means no allocations, locks or syscalls. It does not mean
 constant time, which is what the benchmarks above are about.

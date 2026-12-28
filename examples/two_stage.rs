@@ -53,9 +53,8 @@ fn main() {
 
     // No thread and no deadline, so this runs as fast as the machine allows.
     // That is the reason to prefer this convolver offline: the threaded one
-    // would have to be synchronised with its worker to stay correct, which
-    // costs more than it saves when there is no real-time stream to keep up
-    // with.
+    // needs `process_offline()` to stay correct, and a second core to gain
+    // anything from it.
     let start = Instant::now();
     for (input, output) in signal
         .chunks(BUFFER_SIZE)
