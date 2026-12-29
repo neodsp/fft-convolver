@@ -1,6 +1,6 @@
 [package]
 name = "fft-convolver"
-version = "0.4.0"
+version = "0.5.0"
 edition = "2024"
 authors = ["Stephan Eckes <stephan@neodsp.com>"]
 description = "Audio convolution algorithm in pure Rust for real time audio processing"
@@ -15,15 +15,14 @@ rust-version = "1.87"
 # See more keys and their definitions at https://doc.rust-lang.org/cargo/reference/manifest.html
 
 [dependencies]
-realfft = "3.5.0"
+realfft = "3.5"
 thiserror = "2.0"
-rtsan-standalone = "0.3.0"
+rtsan-standalone = "0.3"
+rtrb = "0.3.5"
 
 [dev-dependencies]
 criterion = "0.8"
-audio-file = "0.4"
-audio-host = "0.1"
-audio-blocks = "0.7"
+audio_thread_priority = { version = "0.37", default-features = false }
 
 [[bench]]
 name = "convolver"
