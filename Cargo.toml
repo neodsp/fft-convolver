@@ -18,7 +18,7 @@ rust-version = "1.87"
 realfft = "3.5"
 thiserror = "2.0"
 rtsan-standalone = "0.3"
-rtrb = "0.3.4"
+rtrb = "0.3.5"
 
 [dev-dependencies]
 criterion = "0.8"
